@@ -1,0 +1,95 @@
+{
+  "name": "TaxLens AI · GST Invoice Compliance Auditor",
+  "nodes": [
+    {
+      "id": "tl-note",
+      "name": "Architecture Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-420, -80],
+      "parameters": {
+        "content": "## TaxLens AI · n8n Companion Blueprint\n1. Accepts invoice PDF via n8n Form or Webhook.\n2. Extracts structured fields with Gemini 2.5 Flash.\n3. Runs deterministic JS audit checks (GSTIN regex, Place-of-Supply CGST/SGST vs IGST, arithmetic check).\n4. Routes clean invoices to Ledger and anomalies to Exceptions.",
+        "color": 4,
+        "width": 380,
+        "height": 260
+      }
+    },
+    {
+      "id": "tl-trigger",
+      "name": "Invoice Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [0, 0],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "taxlens-audit",
+        "responseMode": "lastNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "tl-gemini",
+      "name": "Gemini 2.5 Flash",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1.2,
+      "position": [240, 220],
+      "parameters": {
+        "modelName": "models/gemini-2.5-flash",
+        "options": {
+          "temperature": 0
+        }
+      },
+      "credentials": {}
+    },
+    {
+      "id": "tl-extractor",
+      "name": "Extract GST Fields",
+      "type": "@n8n/n8n-nodes-langchain.informationExtractor",
+      "typeVersion": 1.2,
+      "position": [240, 0],
+      "parameters": {
+        "text": "={{ $json.body.rawText }}",
+        "schemaType": "fromAttributes",
+        "attributes": {
+          "attributes": [
+            { "name": "vendorName", "type": "string", "required": true },
+            { "name": "vendorGstin", "type": "string", "required": true },
+            { "name": "buyerGstin", "type": "string", "required": false },
+            { "name": "invoiceNumber", "type": "string", "required": true },
+            { "name": "invoiceDate", "type": "string", "required": true },
+            { "name": "taxableValue", "type": "number", "required": true },
+            { "name": "cgst", "type": "number", "required": true },
+            { "name": "sgst", "type": "number", "required": true },
+            { "name": "igst", "type": "number", "required": true },
+            { "name": "totalAmount", "type": "number", "required": true }
+          ]
+        }
+      }
+    },
+    {
+      "id": "tl-audit-code",
+      "name": "Deterministic GST Audit",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [500, 0],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "language": "javaScript",
+        "jsCode": "const d = $json.output || {};\nconst issues = [];\nconst gstinRe = /^\\d{2}[A-Z]{5}\\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;\nconst num = (v) => Number(v) || 0;\nconst taxable = num(d.taxableValue), cgst = num(d.cgst), sgst = num(d.sgst), igst = num(d.igst), total = num(d.totalAmount);\nconst vGstin = String(d.vendorGstin || '').trim().toUpperCase();\nconst bGstin = String(d.buyerGstin || '').trim().toUpperCase();\nif (!gstinRe.test(vGstin)) issues.push('Seller GSTIN missing or malformed');\nif (bGstin && !gstinRe.test(bGstin)) issues.push('Buyer GSTIN malformed');\nif (igst > 0 && (cgst > 0 || sgst > 0)) issues.push('Mixed IGST and CGST/SGST');\nif (Math.abs(cgst - sgst) > 1) issues.push('CGST and SGST mismatch');\nif (gstinRe.test(vGstin) && gstinRe.test(bGstin)) {\n  const sameState = vGstin.slice(0,2) === bGstin.slice(0,2);\n  if (sameState && igst > 0) issues.push('Intra-state supply billed with IGST');\n  if (!sameState && (cgst > 0 || sgst > 0)) issues.push('Inter-state supply billed with CGST/SGST');\n}\nconst expected = taxable + cgst + sgst + igst;\nif (Math.abs(expected - total) > 2) issues.push(`Grand total mismatch: expected ${expected.toFixed(2)}, got ${total}`);\nreturn { json: { ...d, status: issues.length ? 'NEEDS_REVIEW' : 'VERIFIED', route: issues.length ? 'EXCEPTIONS' : 'LEDGER', issues } };"
+      }
+    }
+  ],
+  "connections": {
+    "Invoice Webhook Trigger": {
+      "main": [[{ "node": "Extract GST Fields", "type": "main", "index": 0 }]]
+    },
+    "Gemini 2.5 Flash": {
+      "ai_languageModel": [[{ "node": "Extract GST Fields", "type": "ai_languageModel", "index": 0 }]]
+    },
+    "Extract GST Fields": {
+      "main": [[{ "node": "Deterministic GST Audit", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": { "executionOrder": "v1" },
+  "active": false
+}
